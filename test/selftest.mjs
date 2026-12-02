@@ -17,6 +17,7 @@ import {
   isUtcLike,
   normalizeTimeZone,
 } from '../lib/time.js';
+import { cachedFormatterFor, renderClockLinePure } from '../lib/index.js';
 
 let pass = 0;
 let fail = 0;
@@ -125,6 +126,101 @@ eq(formatDuration(3_661_000), '1h 1m 1s', '1 小时 1 分 1 秒');
 eq(formatDuration(90_061_000), '1d 1h 1m 1s', '1 天 1 小时 1 分 1 秒');
 eq(formatDuration(-5000), '0s', '负数夹到 0');
 eq(formatDuration('abc'), '0s', '非数字夹到 0');
+
+// ---------------------------------------------------------------- 边界保护
+//
+// 2026-11-16 自查补的。这两条保护防的是「整轮注入崩掉」：注入跑在
+// agent/pre-step 里，抛一次异常 = 这一轮一条消息都没注入，而且每轮重演，
+// 会话看起来像卡住。失败模式全是静默的，只能靠测试钉住。
+
+section('formatTimestamp 遇到坏 now 会抛（所以要有人挡）');
+
+function throws(fn) {
+  try { fn(); return false; } catch { return true; }
+}
+eq(throws(() => formatTimestamp(NaN, shanghai, 'Asia/Shanghai')), true, 'NaN 会抛');
+eq(throws(() => formatTimestamp(Infinity, shanghai, 'Asia/Shanghai')), true, 'Infinity 会抛');
+eq(throws(() => createTimestampFormatter('Not/AZone')), true, '非法时区构造会抛');
+// 正例：有限数字不该抛，别为了兜底把正常路也堵了。
+eq(throws(() => formatTimestamp(sample, shanghai, 'Asia/Shanghai')), false, '正常时间戳不抛');
+
+section('坏值不许污染别的子句');
+
+eq(Number.isFinite(NaN), false, 'NaN 被 Number.isFinite 判掉（renderClockLine 用它归一 now）');
+eq(Number.isFinite(Infinity), false, 'Infinity 同样被判掉');
+eq(Number.isFinite(undefined), false, 'undefined 同样被判掉');
+eq(Number.isFinite(0), true, '0 是合法时间（1970），不能误杀');
+
+// ---------------------------------------------------------------- 两个保护
+//
+// 2026-11-16 把 `formatterFor` / `renderClockLine` 从 apply() 里抽成纯函数，
+// 就是为了这两条能被测到。抽之前它们是闭包，删掉保护 selftest 依然全绿 ——
+// 那种绿是假的。
+
+section('cachedFormatterFor：非法时区不许抛出去');
+
+{
+  const warnings = [];
+  const cache = new Map();
+  let result;
+  let threw = false;
+  try {
+    // 「Not/AZone」实测会让 Intl 抛 RangeError。注入跑在 agent/pre-step 里，
+    // 抛出去 = 整轮一条消息都没注入，且每轮重演。
+    result = cachedFormatterFor(cache, 'Not/AZone', (level, msg) => warnings.push(`${level}:${msg}`));
+  } catch {
+    threw = true;
+  }
+  eq(threw, false, '非法时区不抛异常（会带崩整轮注入）');
+  ok(result && typeof result.format === 'function', '回落到一个能用的格式化器');
+  ok(warnings.some((w) => w.startsWith('warn:')), '落回时要留下 warn 日志');
+
+  // 兜底之后必须真能格式化出时间，不能是个空壳。
+  const stamp = formatTimestamp(Date.parse('2026-10-19T12:07:29Z'), result, '');
+  ok(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(stamp), `兜底格式化器要能出时间戳，实际 ${stamp}`);
+  // 缓存命中：同一个坏时区再问一次，不重复告警、不重复构造。
+  cachedFormatterFor(cache, 'Not/AZone', (level, msg) => warnings.push(`${level}:${msg}`));
+  eq(warnings.length, 1, '同一个坏时区只告警一次（缓存生效）');
+}
+
+section('renderClockLinePure：坏 now 不许污染其它子句');
+
+{
+  const cfg = { includeSessionId: true, includeTurnCount: true };
+  const flags = { idle: true, userGap: true, global: true };
+  const rec = { lastTurnEndAt: 1_000, previousUserAt: 500, turns: 7 };
+  const formatter = createTimestampFormatter('Asia/Shanghai');
+  const line = renderClockLinePure({
+    mode: 'supplement',
+    sessionId: 's1',
+    rec,
+    now: Number.NaN, // 就是它：原来会渲染出 "NaNs ago"
+    timeZone: 'Asia/Shanghai',
+    formatter,
+    cfg,
+    flags,
+    getGlobal: () => undefined,
+    log: () => {},
+  });
+  ok(line !== null, '坏 now 时仍要给出时钟行（不能整行消失）');
+  ok(!/NaN/.test(line), `绝对不能出现 NaN，实际 ${line}`);
+  ok(line.includes('previous user message unavailable'), `算不出来的间隔要写 unavailable，实际 ${line}`);
+
+  // 正例：正常 now 要真的算出间隔，别为了兜底把正常路也堵了。
+  const good = renderClockLinePure({
+    mode: 'supplement',
+    sessionId: 's1',
+    rec,
+    now: 61_000,
+    timeZone: 'Asia/Shanghai',
+    formatter,
+    cfg,
+    flags,
+    getGlobal: () => undefined,
+    log: () => {},
+  });
+  ok(good.includes('previous user message 1m 0s ago'), `正常路径要算对，实际 ${good}`);
+}
 
 // ----------------------------------------------------------------
 
